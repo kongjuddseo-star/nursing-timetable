@@ -37,11 +37,14 @@ const TT = (() => {
   function buildModel(state) {
     const S = state.settings, W = +S.weeks || 15;
     const okList = S.periods.filter(p => p.ok).map(p => +p.n).sort((a, b) => a - b);
+    const onList = S.periods.filter(p => p.online).map(p => +p.n).sort((a, b) => a - b); // 온라인(야간) 교시
     const okSet = new Set(okList);
     const maxP = Math.max(...S.periods.map(p => +p.n));
     const runs = []; // 연속 교시 묶음 (점심에서 끊김)
     for (const p of okList) { const last = runs[runs.length - 1]; if (last && last[last.length - 1] === p - 1) last.push(p); else runs.push([p]); }
-    const startsFor = len => { const out = []; for (let d = 0; d < 5; d++) for (const r of runs) for (let i = 0; i + len <= r.length; i++) out.push([d, r[i]]); return out; };
+    const onRuns = [];
+    for (const p of onList) { const last = onRuns[onRuns.length - 1]; if (last && last[last.length - 1] === p - 1) last.push(p); else onRuns.push([p]); }
+    const startsFor = (len, rr = runs) => { const out = []; for (let d = 0; d < 5; d++) for (const r of rr) for (let i = 0; i + len <= r.length; i++) out.push([d, r[i]]); return out; };
     const warnings = [];
     const classSize = {}; for (const c of state.classes) classSize[c.grade + '|' + c.sec] = +c.size || 0;
     const profMap = {};
@@ -77,40 +80,66 @@ const TT = (() => {
     // 주차 → 원자 구간(비트) 압축
     const sessions = [];
     const raw = [];
-    for (const c of state.courses) {
-      if (c.place !== '배치') continue;
+    // 비교과 프로그램 → 수업처럼 다룸
+    const allCourses = state.courses.slice();
+    (state.extra || []).forEach((x, i) => {
+      if (!x.name) return;
+      const grades = x.grade === '전체' || !x.grade ? [...new Set(state.classes.map(c => c.grade))] : [x.grade];
+      for (const g of grades) {
+        const mem = (x.members && x.members.length ? x.members : state.classes.filter(c => c.grade === g).map(c => c.sec));
+        const groups = x.mode === '합반' ? [mem] : mem.map(m => [m]); // 기본: 분반마다 따로
+        const profs = String(x.prof || '').split(',').map(v => v.trim()).filter(Boolean);
+        groups.forEach((gm, gi) => allCourses.push({ id: `비교과|${g}|${x.name}|${i}|${gm.join('')}`, extra: true, grade: g, name: x.name, sec: gm.join(','), place: x.place === '배치 안 함' ? '제외' : '배치', blocks: String(x.blocks || ''),
+          weeks: x.weeks || '', members: gm, days: x.day ? [x.day] : [], startAt: x.start ? [String(x.start)] : [], need: x.room ? '' : (x.need || '일반 강의실'), fixed: x.room ? [x.room] : [], prof: profs.length > 1 ? (profs[gi] || '') : (profs[0] || ''), co: [], students: x.students || '' }));
+      }
+    });
+    const scaleWeeks = (rows, cw, label) => { // 팀티칭·온라인 주차가 운영 주차보다 크면(예: 3학년 1~8주) 비례 환산
+      const all = rows.flatMap(t => parseWeeks(t.weeks, W)); if (!all.length) return rows.map(() => []);
+      const mx = Math.max(...all); const scale = mx > cw[cw.length - 1];
+      if (scale) warnings.push(`${label}: 주차(최대 ${mx}주)를 운영 주차에 비례해서 맞춤`);
+      return rows.map(t => { let ws = parseWeeks(t.weeks, W); if (scale) ws = [...new Set(ws.map(w => cw[Math.min(cw.length - 1, Math.ceil(w * cw.length / mx) - 1)]))]; return ws.filter(w => cw.includes(w)); });
+    };
+    for (const c of allCourses) {
+      const place = c.place === '제외(온라인)' ? '온라인' : c.place;
+      if (place !== '배치' && place !== '온라인') continue;
       const blocks = String(c.blocks || '').split('+').map(x => parseInt(x, 10)).filter(x => x > 0);
       if (!blocks.length) { warnings.push(`${c.grade} ${c.name} ${c.sec}: 블록 구성이 비어 있어 배치하지 못함`); continue; }
       const cw = parseWeeks(c.weeks, W);
-      const team = (state.team || []).filter(t => t.grade === c.grade && t.name === c.name && (t.sec === '전체' || t.sec === c.sec) && String(t.weeks ?? '').trim());
+      const match = t => t.grade === c.grade && t.name === c.name && (!t.sec || t.sec === '전체' || t.sec === c.sec) && String(t.weeks ?? '').trim();
+      const team = (state.team || []).filter(match);
       let profs;
-      if (team.length) {
-        const maxTeamWeek = Math.max(...team.flatMap(t => parseWeeks(t.weeks, W)));
-        const scale = maxTeamWeek > cw[cw.length - 1]; // 예: 3학년 1~8주 운영인데 분담이 1~15주로 적힌 경우 → 비례 환산
-        profs = team.map(t => {
-          let ws = parseWeeks(t.weeks, W);
-          if (scale) ws = [...new Set(ws.map(w => cw[Math.min(cw.length - 1, Math.ceil(w * cw.length / maxTeamWeek) - 1)]))];
-          ws = ws.filter(w => cw.includes(w));
-          return { name: t.prof, weeks: ws };
-        }).filter(p => p.weeks.length);
-        if (scale) warnings.push(`${c.grade} ${c.name}: 팀티칭 주차(최대 ${maxTeamWeek}주)를 운영 주차 ${c.weeks} 에 비례해서 맞춤`);
-      } else profs = c.prof ? [{ name: c.prof, weeks: cw }] : [];
-      for (const p of profs) if (!profMap[p.name]) { warnings.push(`${c.name} ${c.sec}: 교수 "${p.name}" 가 교수목록에 없음 (조건 없이 배치)`); profMap[p.name] = { name: p.name, dmax: 99, cmax: 99, allow: DAYS.map(() => new Set(okSet)), dislike: DAYS.map(() => new Set()), like: DAYS.map(() => new Set()), why: DAYS.map(() => ({})) }; }
+      if (team.length) profs = scaleWeeks(team, cw, `${c.grade} ${c.name} 팀티칭`).map((ws, i) => ({ name: team[i].prof, weeks: ws })).filter(p => p.weeks.length);
+      else profs = c.prof ? [{ name: c.prof, weeks: cw }] : [];
+      // 온라인 주차: 과목 전체가 온라인이거나, 온라인 탭에 적은 주차
+      let onW = [];
+      if (place === '온라인') onW = cw.slice();
+      else { const on = (state.online || []).filter(match); if (on.length) onW = [...new Set(scaleWeeks(on, cw, `${c.grade} ${c.name} 온라인`).flat())]; }
+      const faceW = cw.filter(w => !onW.includes(w));
+      for (const p of profs) if (!profMap[p.name]) { if (!c.extra) warnings.push(`${c.name} ${c.sec}: 교수 "${p.name}" 가 교수목록에 없음 (조건 없이 배치)`); profMap[p.name] = { name: p.name, dmax: 99, cmax: 99, allow: DAYS.map(() => new Set(okSet)), dislike: DAYS.map(() => new Set()), like: DAYS.map(() => new Set()), why: DAYS.map(() => ({})) }; }
       const members = (c.members && c.members.length ? c.members : [c.sec]).map(m => c.grade + '|' + m);
       const students = +c.students || members.reduce((a, k) => a + (classSize[k] || 0), 0);
-      let cands;
-      if (c.fixed && c.fixed.length) cands = c.fixed.map(n => roomByName[n]).filter(Boolean);
-      else cands = rooms.filter(r => r.group === (c.need || '일반 강의실'));
-      if (!cands.length && c.need !== '가상강의동') warnings.push(`${c.name} ${c.sec}: 쓸 수 있는 강의실이 없음 (필요 공간: ${c.need || '-'})`);
-      const practice = PRACTICE.has(c.need);
-      let fit = practice ? cands : cands.filter(r => (+r.cap || 0) >= students);
-      const capBad = !practice && cands.length && !fit.length;
-      if (capBad) { fit = cands; warnings.push(`${c.name} ${c.sec}: 수강 ${students}명이 들어갈 강의실이 없음`); }
-      let st = null;
+      let fit = [], capBad = false; const practice = PRACTICE.has(c.need);
+      if (faceW.length) {
+        let cands;
+        if (c.fixed && c.fixed.length) cands = c.fixed.map(n => roomByName[n]).filter(Boolean);
+        else cands = rooms.filter(r => r.group === (c.need || '일반 강의실'));
+        if (!cands.length) warnings.push(`${c.name} ${c.sec}: 쓸 수 있는 강의실이 없음 (필요 공간: ${c.need || '-'})`);
+        fit = practice ? cands : cands.filter(r => (+r.cap || 0) >= students);
+        capBad = !practice && cands.length && !fit.length;
+        if (capBad) { fit = cands; warnings.push(`${c.name} ${c.sec}: 수강 ${students}명이 들어갈 강의실이 없음`); }
+      }
+      const startAt = (c.startAt || []).map(x => parseInt(x, 10)).filter(x => x > 0);
       blocks.forEach((len, bi) => {
-        const starts = startsFor(len).filter(([d]) => !c.days?.length || c.days.includes(DAYS[d]));
-        if (!starts.length) warnings.push(`${c.name} ${c.sec}: ${len}시간 연속 블록을 넣을 시간대가 없음`);
-        raw.push({ id: c.id + '#' + bi, cid: c.id, c, len, bi, cw, profs, members, students, rooms: fit.map(r => r.i), capBad, starts, practice });
+        if (faceW.length) {
+          const starts = startsFor(len).filter(([d, p]) => (!c.days?.length || c.days.includes(DAYS[d])) && (!startAt.length || startAt.includes(p)));
+          if (!starts.length) warnings.push(`${c.name} ${c.sec}: ${len}시간 연속 블록을 넣을 시간대가 없음`);
+          raw.push({ id: c.id + '#' + bi, cid: c.id, c, len, bi, cw: faceW, profs: profs.map(p => ({ name: p.name, weeks: p.weeks.filter(w => faceW.includes(w)) })).filter(p => p.weeks.length), members, students, rooms: fit.map(r => r.i), capBad, starts, practice, online: false });
+        }
+        if (onW.length) {
+          const starts = startsFor(len, onRuns).filter(([d]) => !c.days?.length || c.days.includes(DAYS[d]));
+          if (!starts.length) warnings.push(`${c.name} ${c.sec}: 온라인 ${len}시간 블록을 넣을 야간 교시가 없음 (설정·규칙의 교시표에서 '온라인' 교시 확인)`);
+          raw.push({ id: c.id + '#on' + bi, cid: c.id + '#on', c, len, bi, cw: onW, profs: profs.map(p => ({ name: p.name, weeks: p.weeks.filter(w => onW.includes(w)) })).filter(p => p.weeks.length), members, students, rooms: [], capBad: false, starts, practice: true, online: true });
+        }
       });
     }
     // 원자 구간
@@ -148,7 +177,7 @@ const TT = (() => {
     const sesKeys = M.sessions.map(() => []);
     const tagIds = new Map(); const tagId = t => { if (!tagIds.has(t)) tagIds.set(t, tagIds.size); return tagIds.get(t); };
     M.sessions.forEach((s, i) => {
-      for (const p of s.profs) { add('P:' + p.name, 'P', { s: i, mask: p.mask }); sesKeys[i].push('P:' + p.name); }
+      for (const p of s.profs) { const k = (s.online ? 'Q:' : 'P:') + p.name; add(k, s.online ? 'Q' : 'P', { s: i, mask: p.mask }); sesKeys[i].push(k); }
       for (const k of s.members) { add('C:' + k, 'C', { s: i, mask: s.mask, tid: tagId(s.c.grade + '|' + s.c.name) }); sesKeys[i].push('C:' + k); }
       add('U:' + s.cid, 'U', { s: i, mask: s.mask }); sesKeys[i].push('U:' + s.cid);
       if (retakeW) {
@@ -210,7 +239,7 @@ const TT = (() => {
         const bl = M.blocked.C[r.name];
         for (let x = 0; x < n; x++) {
           const i = mem[x].s, d = sd[i], e = sp[i] + M.sessions[i].len;
-          for (let p = sp[i]; p < e; p++) { if (bl && bl[d + '|' + p]) cost += H; if (p >= 8) cost += lateW; }
+          if (!M.sessions[i].online) for (let p = sp[i]; p < e; p++) { if (bl && bl[d + '|' + p]) cost += H; if (p >= 8) cost += lateW; }
           for (let y = x + 1; y < n; y++) if (mem[x].tid !== mem[y].tid) cost += H * ovm(i, mem[x].mask, mem[y].s, mem[y].mask);
         }
         if (gapW || dayMax) for (const a of r.atoms) for (let d = 0; d < 5; d++) {
@@ -223,6 +252,10 @@ const TT = (() => {
           cost += gapW * gaps * gaps;
           if (dayMax && tot > dayMax) cost += 15 * (tot - dayMax);
         }
+        return cost;
+      }
+      if (r.type === 'Q') { // 온라인 수업끼리 같은 교수 겹침은 되도록 피함
+        for (let x = 0; x < n; x++) for (let y = x + 1; y < n; y++) cost += 20 * ovm(mem[x].s, mem[x].mask, mem[y].s, mem[y].mask);
         return cost;
       }
       if (r.type === 'G') {
@@ -309,8 +342,9 @@ const TT = (() => {
     }
     async function run({ iterations = 300000, onProgress, yieldEvery = 5000, shouldStop } = {}) {
       if (!movable.length) return result();
-      if (!Object.keys(prev).length) {
-        const order = movable.slice().sort((a, b) => M.sessions[a].starts.length * (M.sessions[a].rooms.length || 1) - M.sessions[b].starts.length * (M.sessions[b].rooms.length || 1) || M.sessions[b].len - M.sessions[a].len);
+      const fresh = movable.filter(i => !prev[M.sessions[i].id] && !lockMap[M.sessions[i].id]);
+      if (fresh.length) { // 새로 생긴 수업(처음 배치, 새 과목, 온라인·비교과 추가)은 빈 자리부터 채움
+        const order = fresh.slice().sort((a, b) => M.sessions[a].starts.length * (M.sessions[a].rooms.length || 1) - M.sessions[b].starts.length * (M.sessions[b].rooms.length || 1) || M.sessions[b].len - M.sessions[a].len);
         greedy(order);
         if (total < best) { best = total; bestState = snap(); }
       }
@@ -352,17 +386,17 @@ const TT = (() => {
   function check(state, assign, M) {
     M = M || buildModel(state);
     const issues = [];
-    const label = s => `${s.c.grade} ${s.c.name}${s.c.sec ? ' ' + s.c.sec : ''}`;
+    const label = s => `${s.c.grade} ${s.c.name}${s.c.sec ? ' ' + s.c.sec : ''}${s.online ? '(온라인)' : ''}`;
     const atomTxt = mask => { const ws = M.atoms.filter((_, a) => mask >> a & 1).flat(); return ws.length === M.W || !ws.length ? '' : ` (${ws[0]}~${ws[ws.length - 1]}주)`; };
     const occ = {}; // key -> 'd|p|a' -> [labels]
     const put = (key, d, p, mask, lab, tag) => { for (let a = 0; a < M.atoms.length; a++) if (mask >> a & 1) { const k = d + '|' + p + '|' + a; ((occ[key] ??= {})[k] ??= []).push({ lab, tag, a }); } };
     const profDay = {};
     for (const s of M.sessions) {
       const A0 = assign[s.id];
-      if (!A0) { issues.push({ level: '반드시', kind: '배치 불가', text: `${label(s)}: 넣을 수 있는 시간대가 없음` }); continue; }
+      if (!A0) { issues.push({ level: '반드시', kind: '배치 불가', text: `${label(s)}: ${s.starts.length ? '아직 자리가 없음 — 자동 배치를 다시 실행하세요' : '넣을 수 있는 시간대가 없음'}` }); continue; }
       const { d, p, room } = A0;
       const when = `${DAYS[d]} ${p}${s.len > 1 ? '~' + (p + s.len - 1) : ''}교시`;
-      for (const pr of s.profs) {
+      for (const pr of (s.online ? [] : s.profs)) {
         const P = M.profMap[pr.name];
         const bad = []; for (let x = p; x < p + s.len; x++) if (!P.allow[d].has(x) || M.blocked.P[pr.name]?.[d + '|' + x]) bad.push(x);
         if (bad.length) issues.push({ level: '반드시', kind: '교수 불가 시간', who: pr.name, text: `${pr.name} — ${label(s)} ${when}: ${P.why[d][bad[0]] || M.blocked.P[pr.name]?.[d + '|' + bad[0]] || '불가 시간'}` });
@@ -378,7 +412,7 @@ const TT = (() => {
         for (let x = p; x < p + s.len; x++) put('R:' + room, d, x, s.mask, label(s));
         const R = M.rooms.find(r => r.name === room);
         if (R && !s.practice && (+R.cap || 0) < s.students) issues.push({ level: '가능하면', kind: '강의실 인원', text: `${label(s)}: ${room} 수용 ${R.cap}명 < 수강 ${s.students}명` });
-      } else if (s.c.need !== '가상강의동') issues.push({ level: '반드시', kind: '강의실 없음', text: `${label(s)}: 배정할 강의실이 없음` });
+      } else if (!s.online) issues.push({ level: '반드시', kind: '강의실 없음', text: `${label(s)}: 배정할 강의실이 없음` });
     }
     const wk = atomsList => { const ws = atomsList.map(a => M.atoms[a]).flat().sort((x, y) => x - y); if (!ws.length || ws.length === M.W) return ''; const parts = []; let s0 = ws[0], pv = ws[0]; for (const w of ws.slice(1).concat([null])) { if (w === pv + 1) { pv = w; continue; } parts.push(s0 === pv ? '' + s0 : s0 + '~' + pv); s0 = pv = w; } return ' (' + parts.join(', ') + '주)'; };
     const grp = new Map();

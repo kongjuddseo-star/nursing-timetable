@@ -49,8 +49,32 @@ CREATE TABLE IF NOT EXISTS users(
   role TEXT NOT NULL, pw_hash TEXT NOT NULL, must_change INTEGER NOT NULL DEFAULT 1,
   init_pw INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS versions(
-  id INTEGER PRIMARY KEY, state TEXT NOT NULL, saved_by TEXT NOT NULL, saved_at TEXT NOT NULL, note TEXT);
+  id INTEGER PRIMARY KEY, state TEXT NOT NULL, saved_by TEXT NOT NULL, saved_at TEXT NOT NULL, note TEXT, term TEXT);
 """
+FIRST_TERM = "2026-2"  # 학기 선택 기능 전에 저장한 데이터는 이 학기로 옮김
+
+
+def term_label(term):
+    y, h = term.split("-")
+    return f"{y}학년도 {h}학기"
+
+
+def valid_term(term):
+    import re
+    return bool(re.fullmatch(r"20\d\d-[12]", term or ""))
+
+
+def migrate_state(st):
+    """직원 의견(2026-12-01) 반영: 시뮬레이션실습은 4시간으로 배치(1~4 또는 6~9교시, 수·금)."""
+    if st.get("schema", 1) >= 2:
+        return st, False
+    for c in st.get("courses", []):
+        if "시뮬레이션실습" in c.get("name", "") and c.get("place") == "제외(배치 불필요)":
+            c.update(place="배치", blocks="4", startAt=["1", "6"], days=c.get("days") or ["수", "금"],
+                     weeks=c.get("weeks") or "1~" + str(st.get("settings", {}).get("weeks", 15)),
+                     need=c.get("need") or "시뮬레이션실습실")
+    st["schema"] = 2
+    return st, True
 ROLES = ("관리자", "직원")
 
 
@@ -81,6 +105,10 @@ def init_db():
     """
     con = sqlite3.connect(DB_PATH, timeout=10)
     con.executescript(SCHEMA)
+    cols = [r[1] for r in con.execute("PRAGMA table_info(versions)")]
+    if "term" not in cols:
+        con.execute("ALTER TABLE versions ADD COLUMN term TEXT")
+    con.execute("UPDATE versions SET term=? WHERE term IS NULL", (FIRST_TERM,))
     pw = os.environ.get("INIT_PASSWORD")
     if con.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0 and pw:
         for part in (os.environ.get("INIT_ACCOUNTS") or "").split(";"):
@@ -108,8 +136,15 @@ def init_db():
         seed = os.path.join(BASE, "seed_state.json")
         if os.path.exists(seed):
             with open(seed, encoding="utf-8") as f:
-                con.execute("INSERT INTO versions(state,saved_by,saved_at,note) VALUES(?,?,?,?)",
-                            (f.read(), "처음 데이터", now(), "2026-11-27 가안"))
+                con.execute("INSERT INTO versions(state,saved_by,saved_at,note,term) VALUES(?,?,?,?,?)",
+                            (f.read(), "처음 데이터", now(), "2026-11-27 가안", FIRST_TERM))
+    # 학기마다 최신 저장본을 새 형식으로 (한 번만)
+    for (term,) in con.execute("SELECT DISTINCT term FROM versions").fetchall():
+        row = con.execute("SELECT state FROM versions WHERE term=? ORDER BY id DESC LIMIT 1", (term,)).fetchone()
+        st, changed = migrate_state(json.loads(row[0]))
+        if changed:
+            con.execute("INSERT INTO versions(state,saved_by,saved_at,note,term) VALUES(?,?,?,?,?)",
+                        (json.dumps(st, ensure_ascii=False), "자동 변환", now(), "직원 의견 반영(시뮬레이션 4시간 배치) — 자동 배치를 다시 실행하세요", term))
     con.commit()
     con.close()
 
@@ -280,20 +315,78 @@ def index():
 @app.get("/api/me")
 @login_required(api=True)
 def api_me():
-    return jsonify(login_id=g.user["login_id"], name=g.user["name"], role=g.user["role"])
+    t = session.get("term")
+    return jsonify(login_id=g.user["login_id"], name=g.user["name"], role=g.user["role"], term=t, termLabel=term_label(t) if t else None)
+
+
+@app.get("/api/terms")
+@login_required(api=True)
+def api_terms():
+    rows = db().execute("""SELECT v.term, v.saved_at, v.saved_by FROM versions v
+        JOIN (SELECT term, MAX(id) mid FROM versions GROUP BY term) m ON v.id = m.mid ORDER BY v.term DESC""").fetchall()
+    return jsonify([dict(term=r["term"], label=term_label(r["term"]), savedAt=r["saved_at"], savedBy=r["saved_by"]) for r in rows])
+
+
+@app.post("/api/term")
+@login_required(api=True)
+def api_pick_term():
+    t = (request.get_json(silent=True) or {}).get("term")
+    if t is None:
+        session.pop("term", None)
+        return jsonify(ok=True)
+    if not valid_term(t) or not db().execute("SELECT 1 FROM versions WHERE term=?", (t,)).fetchone():
+        return jsonify(error="none"), 404
+    session["term"] = t
+    return jsonify(ok=True)
+
+
+COPY_BASE = ("settings", "classes", "profs", "conds", "rooms", "blocked", "rules", "ruleOpts", "extra")
+COPY_ALL = COPY_BASE + ("courses", "team", "online")
+
+
+@app.post("/api/terms")
+@login_required(api=True)
+def api_new_term():
+    b = request.get_json(silent=True) or {}
+    t, src, mode = b.get("term"), b.get("copyFrom"), b.get("mode", "base")
+    con = db()
+    if not valid_term(t):
+        return jsonify(error="bad"), 400
+    if con.execute("SELECT 1 FROM versions WHERE term=?", (t,)).fetchone():
+        return jsonify(error="exists"), 409
+    base = con.execute("SELECT state FROM versions WHERE term=? ORDER BY id DESC LIMIT 1", (src,)).fetchone() if src else None
+    old = json.loads(base["state"]) if base else json.loads(con.execute("SELECT state FROM versions ORDER BY id DESC LIMIT 1").fetchone()["state"])
+    keys = COPY_ALL if mode == "all" else (COPY_BASE if mode == "base" else ("settings", "classes", "ruleOpts"))
+    st = {k: old.get(k) for k in keys if k in old}
+    for k in ("courses", "team", "online", "extra", "profs", "conds", "rooms", "blocked", "rules", "classes"):
+        st.setdefault(k, [])
+    st["settings"] = dict(old.get("settings", {}), semester=term_label(t))
+    st.update(locked={}, result=None, schema=2)
+    note = f"새 학기 — {term_label(src) if base else '기본'}에서 " + {"all": "전부", "base": "교수·강의실·설정"}.get(mode, "설정만") + " 가져옴"
+    con.execute("INSERT INTO versions(state,saved_by,saved_at,note,term) VALUES(?,?,?,?,?)",
+                (json.dumps(st, ensure_ascii=False), g.user["name"], now(), note, t))
+    con.commit()
+    session["term"] = t
+    return jsonify(ok=True)
+
+
+def _term():
+    return session.get("term")
 
 
 def _latest():
-    return db().execute("SELECT * FROM versions ORDER BY id DESC LIMIT 1").fetchone()
+    return db().execute("SELECT * FROM versions WHERE term=? ORDER BY id DESC LIMIT 1", (_term(),)).fetchone()
 
 
 @app.get("/api/state")
 @login_required(api=True)
 def api_state():
     v = _latest()
+    if not v:
+        return jsonify(error="term"), 409
     state = json.loads(v["state"])
     state["savedAt"] = v["saved_at"]
-    return jsonify(state=state, version=v["id"], savedBy=v["saved_by"], savedAt=v["saved_at"])
+    return jsonify(state=state, version=v["id"], savedBy=v["saved_by"], savedAt=v["saved_at"], term=_term(), termLabel=term_label(_term()))
 
 
 @app.put("/api/state")
@@ -301,6 +394,8 @@ def api_state():
 def api_save():
     body = request.get_json(silent=True) or {}
     state = body.get("state")
+    if not _term():
+        return jsonify(error="term"), 409
     if not isinstance(state, dict) or "courses" not in state:
         return jsonify(error="bad"), 400
     con = db()
@@ -311,9 +406,9 @@ def api_save():
         return jsonify(error="conflict", savedBy=v["saved_by"], savedAt=v["saved_at"]), 409
     t = now()
     state["savedAt"] = t
-    cur = con.execute("INSERT INTO versions(state,saved_by,saved_at) VALUES(?,?,?)",
-                      (json.dumps(state, ensure_ascii=False), g.user["name"], t))
-    con.execute("DELETE FROM versions WHERE id NOT IN (SELECT id FROM versions ORDER BY id DESC LIMIT ?)", (KEEP_VERSIONS,))
+    cur = con.execute("INSERT INTO versions(state,saved_by,saved_at,term) VALUES(?,?,?,?)",
+                      (json.dumps(state, ensure_ascii=False), g.user["name"], t, _term()))
+    con.execute("DELETE FROM versions WHERE term=? AND id NOT IN (SELECT id FROM versions WHERE term=? ORDER BY id DESC LIMIT ?)", (_term(), _term(), KEEP_VERSIONS))
     con.commit()
     return jsonify(version=cur.lastrowid, savedAt=t)
 
@@ -321,7 +416,7 @@ def api_save():
 @app.get("/api/versions")
 @login_required(api=True)
 def api_versions():
-    rows = db().execute("SELECT id,saved_by,saved_at,note FROM versions ORDER BY id DESC LIMIT 50").fetchall()
+    rows = db().execute("SELECT id,saved_by,saved_at,note FROM versions WHERE term=? ORDER BY id DESC LIMIT 50", (_term(),)).fetchall()
     return jsonify([dict(r) for r in rows])
 
 
@@ -329,11 +424,11 @@ def api_versions():
 @login_required(api=True)
 def api_restore(vid):
     con = db()
-    v = con.execute("SELECT * FROM versions WHERE id=?", (vid,)).fetchone()
+    v = con.execute("SELECT * FROM versions WHERE id=? AND term=?", (vid, _term())).fetchone()
     if not v:
         return jsonify(error="none"), 404
     t = now()
-    cur = con.execute("INSERT INTO versions(state,saved_by,saved_at,note) VALUES(?,?,?,?)",
-                      (v["state"], g.user["name"], t, f"{v['saved_at']} 저장본으로 되돌림"))
+    cur = con.execute("INSERT INTO versions(state,saved_by,saved_at,note,term) VALUES(?,?,?,?,?)",
+                      (v["state"], g.user["name"], t, f"{v['saved_at']} 저장본으로 되돌림", _term()))
     con.commit()
     return jsonify(version=cur.lastrowid)
